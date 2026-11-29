@@ -1,0 +1,171 @@
+# TODO-list / work log — strix2ltx25
+
+> **Read this first after a crash.** This file is the checkpoint: it holds what was
+> tried, what was measured, what is still open, and how to get the box back.
+> Everything here is *measured on this machine* unless marked "untested".
+
+Status snapshot (kept current — update the timestamp when you change anything):
+
+| | |
+|---|---|
+| last update | 2026-11-29 ~19:55 CET |
+| HEAD | `5599cf3 perf(cfg 1.0): don't encode a negative prompt ComfyUI throws away` (pushed) |
+| offline tests | `../.comfyui/bin/python tests/test_ltx_video.py` → **11/11 passed** |
+| server | ComfyUI **0.46.0** on `127.0.0.1:8188`, `--highvram --disable-smart-memory --enable-manager` |
+| models | `ltx-2.5-22b-distilled-transformer-comfy-int8-convrot` (20.5 GB) + `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot` (14.6 GB) |
+| box | Strix Halo, Ryzen AI MAX+ 395 / Radeon 8060S, gfx1151, **122 GiB UMA** (iGPU addresses ~117 GiB) |
+
+---
+
+## 0. Recovery drill (after the desktop/agent died)
+
+The failure mode here is a **GPU wedge, not a reboot**: the desktop and every
+terminal in it die, the machine (and usually the ComfyUI server) survives.
+
+```bash
+pgrep -af "python main.py"                                    # server still there?
+curl -s -m 5 http://127.0.0.1:8188/system_stats | head -c 200 # answers?
+free -g                                                       # RAM back?
+journalctl -b 0 -k --since "19:35" | grep -iE "ring .*timeout|device wedged|hogged CPU"
+```
+
+* Kernel lines to look for: `svm_range_restore_work [amdgpu] hogged CPU`,
+  `ring gfx_0.0.0 timeout`, `Ring gfx_0.0.0 reset succeeded`, `device wedged`.
+* If the server answers → **keep it**, models are still resident, next render is warm.
+* If it hangs (connection accepted, no reply) → `pkill -f "python main.py"`, wait
+  for RAM to drop, then `cd .. && setsid nohup bash start_comfyui.sh > /tmp/comfyui.log 2>&1 &`
+  and wait for `To see the GUI go to:` in the log. First render after that is cold
+  (+60…90 s while Gemma/LTXAV load).
+* After a wedge `rocm-smi`/`amd-smi` may report a nonsense VRAM total (e.g. 512 MB).
+  Symptom, not a cause; ignore it or restart the server.
+* Then re-run the offline tests (no GPU) before touching the renderer again.
+
+## 1. Hard rules learned the expensive way
+
+1. **Never `--decode plain`.** Untiled `VAEDecode` on 121 frames @ 1152×512 (fp32
+   VAE, LTXAV+Gemma still resident) wedged the GPU at 19:40 and took gnome-shell,
+   gdm and the agent session down with it. It is also *slower*: 50.7 s vs 45.2 s
+   tiled. `ltx_video.py` now refuses it; `--allow-plain-decode` exists only for
+   other, non-UMA machines. **Do not re-run this experiment.**
+2. **One GPU job at a time, always under `timeout`.** A hung render holds the GPU;
+   a second one queued behind it is unrecoverable without killing the server.
+3. Keep **≥ 40 GiB free** (`free -g`) before starting a render; the pipeline peaks
+   around 48 GB resident and the kernel needs room for the GTT page tables.
+4. Write test renders to `/tmp/…` — `.gitignore` only ignores `/out.mp4` (line 226),
+   so any other `-o foo.mp4` inside the repo shows up as a new 1 MB untracked file.
+5. Re-runs that only change *post-processing* hit ComfyUI's node cache and are
+   nearly free (measured 4.6 s) — that is a feature for decode/gain experiments,
+   but remember it when you *want* a cold measurement: change the prompt text.
+6. The `IMPORT FAILED: custom_nodes/ComfyUI-LTXVideo` line in the server log is
+   expected (kornia API change) and harmless — this pipeline is comfy-core only.
+
+## 2. Done
+
+- [x] **Negative prompt elided at CFG 1.0 → −10 s, output bit-identical.**
+  `comfy/samplers.py::sampling_function` sets `uncond_ = None` when the scale is
+  1.0, and `Guider_LTXAVDualCFG` (`comfy_extras/nodes_lt.py`) only sets
+  `disable_cfg1_optimization` when `video_cfg != audio_cfg`. At the distilled
+  defaults (`--cfg 1.0 --audio-cfg 1.0`) the negative `CLIPTextEncode` therefore
+  cost **13.3 s** of Gemma time and was discarded. `build_graph()` now points the
+  negative conditioning at the positive encode in that case;
+  `--always-encode-negative` restores the old graph, and cfg > 1 re-enables the
+  real negative automatically.
+  A/B, same seed, cold prompt: **133.1 s → 123.2 s (−7.4 %)**; identical raw frames
+  (`PSNR y:inf u:inf v:inf`) and identical audio md5 → provably lossless.
+  Files: `ltx_video.py` (build_graph + `--always-encode-negative`),
+  `tests/test_ltx_video.py::test_negative_encode_only_when_it_is_used`.
+- [x] **`--decode plain` is refused by default** + `--allow-plain-decode` override;
+  help text corrected (it used to claim plain was "faster"). Covered by
+  `test_plain_decode_is_refused`. `--dry-run` still builds the plain graph.
+- [x] README: new flag rows, findings rewritten, GPU-wedge troubleshooting added.
+- [x] Earlier: `--list-models` accepts both ComfyUI 0.46 `/object_info` combo
+  shapes; sample photo vendored into `input/` so the quick start is self-contained.
+
+## 3. Open — where the time actually goes
+
+Reference run (5 s @ 1152×512, standard preset, negative elided, warm server):
+
+```
+ CLIPTextEncode (prompt)      13.4 s   ← 14.6 GB Gemma load
+ Pass 1  (576×256, 8 steps)   23.8 s
+ Pass 2  (1152×512, 4 steps)  46.2 s   ┐ ~65 % of the render
+ VAEDecodeTiled               32.6 s   ┘
+ audio decode + SaveVideo       4.7 s
+ total                        123.2 s
+```
+
+Order = best expected gain ÷ risk. **Do them one at a time, never both variants
+in one shell loop** (that is what killed the box: the loop kept going into `plain`).
+
+- [ ] **T1 — tiled decode tile sweep (low risk, ~2 min/run).** `VAEDecodeTiled` is
+  32 s of every standard render; `--tile-size` is exposed but only ever tested at
+  768. Run *each* size as its own command and compare the `VAEDecodeTiled` line:
+  ```bash
+  cd ~/Documents/development/comfyui_flu2_strix_halo/strix2ltx25
+  timeout 400 ../.comfyui/bin/python ltx_video.py -i input/barcelona.jpg \
+      -p "<same prompt>" -d 5 --tile-size 512 -o /tmp/tile512.mp4 2>&1 | grep -E "^render|VAEDecode"
+  ```
+  Note: tiles change pixels slightly, so PSNR-compare against `/tmp/negskip.mp4`
+  (`tools/eval_output.py`) before declaring a winner.
+- [ ] **T2 — attention backend (medium risk: needs a server restart).** Server log
+  says `pytorch attention`. Candidates from `main.py --help`:
+  `--use-ck-attention`, `--use-sage-attention`, `--use-flash-attention`. Sampling is
+  ~70 s of the render, so even 10 % is 7 s. Restart with one flag, re-run the
+  reference render, compare the two `SamplerCustomAdvanced` lines **and** PSNR —
+  wrong/`fp16` attention paths change output, so this is a quality question too.
+- [ ] **T3 — `comfy_kitchen` triton backend is `available: True, disabled: True`**
+  in the server log, and it advertises `rms_rope`, `adaln`, `int8_linear`,
+  `quantize_mxfp8` — i.e. exactly the ops of this int8-convrot model. Find the
+  switch (env var / CLI flag in `ComfyUI/comfy_kitchen`) and A/B the sample passes.
+  Untried: nothing here has been measured yet.
+- [ ] **T4 — node cache policy (low risk).** Log shows a "RAM pressure cache";
+  `--cache-none` / `--cache-lru N` change what gets recomputed on a re-run. Matters
+  for the iterate-on-the-prompt workflow more than for a cold render.
+- [ ] **T5 — refine-pass length.** `REFINE_SIGMAS` (4 sigmas) drives the 46 s pass 2.
+  Dropping to 2 sigmas is the single biggest lever left; needs a visual check
+  (`--strength`, sharpness) — measure with `tools/eval_output.py`, don't eyeball it.
+- [ ] **T6 — `--fp16-vae` / `--cpu-vae` server flags** for the 32 s decode. On UMA
+  fp16 VAE trades a bit of quality for memory pressure; measure before adopting.
+- [ ] **T7 — housekeeping:** `out.mp4` is already ignored (`.gitignore:226 /out.mp4`);
+  do **not** blanket-ignore `*.mp4`, the `tests/*.mp4` renders are deliberately
+  tracked. Open question only: should the vendored test videos stay in git?
+
+### Explicitly NOT worth trying
+* `--gpu-only` / `--highvram` style tuning — the renderer peaks at ~48 GB of the
+  ~117 GiB the iGPU can address; memory residency is not the bottleneck.
+* `--decode plain` (see rule 1).
+* More steps at the same geometry: the model is distilled, 8 sigmas is its schedule.
+
+## 4. Recipes
+
+```bash
+# offline unit tests (no server, no GPU) — always safe
+../.comfyui/bin/python tests/test_ltx_video.py
+
+# print the graph without touching the GPU
+../.comfyui/bin/python ltx_video.py -i input/barcelona.jpg -p "x" -d 1 --dry-run | head
+
+# what the server accepts for --unet/--clip/--*-vae
+../.comfyui/bin/python ltx_video.py --list-models
+
+# reference render (the numbers above)
+timeout 400 ../.comfyui/bin/python ltx_video.py -i input/barcelona.jpg \
+    -p "Slow cinematic push-in over the city at golden hour; clouds drift, traffic crawls" \
+    -d 5 -o /tmp/ref.mp4
+
+# identical-output check (what proved the elision lossless)
+ffmpeg -v error -i /tmp/a.mp4 -i /tmp/b.mp4 -lavfi psnr -f null - 2>&1 | tail -1
+for f in /tmp/a.mp4 /tmp/b.mp4; do ffmpeg -v error -i $f -map 0:a:0 -c pcm_s16le -f wav - 2>/dev/null | md5sum; done
+
+# quality / motion / loudness of a render
+../.comfyui/bin/python tools/eval_output.py /tmp/ref.mp4
+```
+
+## 5. Change log
+
+| when | what | result |
+|---|---|---|
+| 2026-11-29 19:33 | A/B `--always-encode-negative` on/off, cold prompt | 133.1 s vs 123.2 s, PSNR `inf` → elision is free |
+| 2026-11-29 19:40 | `for dec in tiled plain` loop on 0.46 | `tiled` finished (`/tmp/dec_tiled.mp4`), **`plain` wedged the GPU**, desktop + agent session died, box stayed up |
+| 2026-11-29 19:52 | post-mortem via `journalctl -b 0 -k`, guard added, this file written | refuse `--decode plain`, 11/11 tests |
+| earlier (Oct 19) | first full benchmark sweep A…H, tiled-vs-untiled decode | see README "Measured on this machine" |
