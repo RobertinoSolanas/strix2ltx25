@@ -18,6 +18,7 @@ class Args:
         d = dict(upscale=True, audio=True, enhance=False, decode="tiled", tile_size=768,
                  strength=0.7, refine_strength=1.0, steps=8, sampler="euler_ancestral",
                  cfg=1.0, audio_cfg=1.0, seed=42, img_compression=18,
+                 always_encode_negative=False,
                  audio_volume_db=0,
                  filename_prefix="video/test", unet="u.safetensors", clip="c.safetensors",
                  enhance_clip="e.safetensors", video_vae="v.safetensors",
@@ -100,10 +101,13 @@ def test_graph_variants():
                 # literal text or as a link into the enhancer - never as a bare id
                 texts = [v["inputs"]["text"] for v in g.values()
                          if v["class_type"] == "CLIPTextEncode"]
-                assert "neg" in texts
                 prompt_ok = ("a prompt" in texts) or (
                     enhance and any(isinstance(t, list) for t in texts))
                 assert prompt_ok, texts
+                # at cfg 1.0 the negative is not encoded at all (see
+                # test_negative_encode_only_when_it_is_used), so it shows up
+                # exactly when there are two encodes
+                assert ("neg" in texts) == (len(texts) == 2), texts
 
                 # refine pass must re-anchor on the (upscaled) first frame
                 if upscale:
@@ -118,6 +122,27 @@ def test_audio_gain_node():
     assert "AudioAdjustVolume" in _classes(on)
     assert "AudioAdjustVolume" not in _classes(off)
     _check_links(on)
+
+
+def test_negative_encode_only_when_it_is_used():
+    def cond(g):
+        c = next(v for v in g.values() if v["class_type"] == "LTXVConditioning")
+        return c["inputs"]["positive"], c["inputs"]["negative"]
+
+    # cfg 1.0 on both modalities -> comfy discards the uncond pass, so encode once
+    for kw in ({"audio": True}, {"audio": False}):
+        g = L.build_graph("p.jpg", "x", "n", 49, 24, 960, 416, Args(upscale=False, **kw))
+        assert _classes(g).count("CLIPTextEncode") == 1, kw
+        assert cond(g)[0] == cond(g)[1], kw
+        _check_links(g)
+
+    # any real guidance -> the negative embed matters again
+    for kw in ({"cfg": 1.5}, {"audio_cfg": 2.0}, {"always_encode_negative": True}):
+        g = L.build_graph("p.jpg", "x", "n", 49, 24, 960, 416,
+                          Args(upscale=False, audio=True, **kw))
+        assert _classes(g).count("CLIPTextEncode") == 2, kw
+        assert cond(g)[0] != cond(g)[1], kw
+        _check_links(g)
 
 
 def test_plain_decode_variant():
@@ -145,6 +170,22 @@ def test_combo_options_both_object_info_formats():
     assert L.combo_options({"options": ["x"]}) == ["x"]
     assert L.combo_options(["COMBO", {"multiselect": False}]) == []
     assert L.combo_options("COMBO") == []
+
+
+def test_plain_decode_is_refused():
+    """--decode plain wedged this GPU (see README findings) -> main() must stop it
+    before a prompt is ever submitted.  Checked here because the exit happens
+    before any file or network access."""
+    base = ["-i", "photo.jpg", "-p", "hi", "-d", "1"]
+    try:
+        L.main(base + ["--decode", "plain"])
+    except SystemExit as e:
+        assert "refused" in str(e), e
+    else:
+        raise AssertionError("--decode plain went through without the override")
+    # the graph builder itself still supports it (--dry-run never touches the GPU)
+    g = L.build_graph("photo.jpg", "p", "n", 49, 24, 960, 416, Args(decode="plain"))
+    assert "VAEDecode" in _classes(g) and "VAEDecodeTiled" not in _classes(g)
 
 
 def main():

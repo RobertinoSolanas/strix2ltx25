@@ -424,7 +424,15 @@ def build_graph(
         text_ref = [n_gen, 0]
 
     n_pos = node("CLIPTextEncode", {"clip": [n_clip, 0], "text": text_ref}, "Prompt")
-    n_neg = node("CLIPTextEncode", {"clip": [n_clip, 0], "text": negative}, "Negative")
+    # At cfg 1.0 comfy's cfg1 optimization sets the uncond conditioning to None
+    # (comfy/samplers.py sampling_function), and Guider_LTXAVDualCFG only turns that
+    # optimization off when video_cfg != audio_cfg.  So with both at 1.0 the negative
+    # embed is computed by a 14 GB Gemma pass and then discarded -> ~13 s for nothing.
+    if args.always_encode_negative or not (math.isclose(args.cfg, 1.0) and
+                                           math.isclose(args.audio_cfg, 1.0)):
+        n_neg = node("CLIPTextEncode", {"clip": [n_clip, 0], "text": negative}, "Negative")
+    else:
+        n_neg = n_pos
     n_cond = node("LTXVConditioning", {"positive": [n_pos, 0], "negative": [n_neg, 0],
                                       "frame_rate": float(fps)}, "LTXV conditioning")
 
@@ -578,9 +586,17 @@ def parse_args(argv=None):
     g.add_argument("--audio-volume-db", type=int, default=0,
                    help="gain on the generated audio, dB (0 = untouched, -6 to leave headroom)")
     g.add_argument("--decode", choices=["tiled", "plain"], default="tiled",
-                   help="video decode: tiled (safe, slower) or plain (needs lots of RAM, faster)")
+                   help="video decode; tiled is both the safe AND the faster option "
+                        "on this box - plain is measured slower and has wedged the GPU")
+    g.add_argument("--allow-plain-decode", action="store_true",
+                   help="override the guard that refuses --decode plain (see README "
+                        "'Findings': the untiled VAE decode reset the GPU and killed "
+                        "the whole desktop here)")
     g.add_argument("--tile-size", type=int, default=TILE_SIZE, help="tile edge for --decode tiled")
     g.add_argument("--negative", default=DEFAULTS["negative"])
+    g.add_argument("--always-encode-negative", action="store_true",
+                   help="encode the negative prompt even at cfg 1.0, where it is unused "
+                        "anyway (~13 s slower); implied automatically when --cfg/--audio-cfg > 1")
     g.add_argument("--preset", choices=sorted(PRESETS),
                    help="shortcut for megapixels/steps/upscale/enhance/audio; "
                         "any flag you also pass explicitly wins over the preset")
@@ -638,6 +654,15 @@ def main(argv=None) -> int:
         args.prompt = open(args.prompt_file, encoding="utf-8").read().strip()
     if not args.prompt:
         sys.exit("!! empty prompt")
+    # VAEDecode (untiled) holds the whole clip in one fp32 buffer: measured slower
+    # than tiled *and* it wedged this UMA box (amdgpu ring timeouts + resets, GNOME
+    # torn down).  --dry-run stays allowed, it never touches the GPU.
+    if args.decode == "plain" and not args.allow_plain_decode and not args.dry_run:
+        sys.exit("!! --decode plain is refused: on this machine the untiled VAE decode "
+                 "is slower than tiled (50.7 s vs 45.2 s) and has hard-wedged the GPU "
+                 "(amdgpu ring reset, desktop session killed).\n"
+                 "!! Use the default --decode tiled, or pass --allow-plain-decode if "
+                 "you have a machine that can take it.")
 
     args.verbose = not args.quiet
 

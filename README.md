@@ -76,8 +76,9 @@ Duration is snapped onto the VAE's `8n+1` frame grid (`5 s @ 24 fps → 121 fram
 | `--enhance / --no-enhance` | off | Gemma rewrites your one-liner into a long LTX prompt (+~17 s) |
 | `--steps` | 8 | pass-1 sigma schedule (4 / 6 / 8) |
 | `--seed` | 42 | `-1` for random |
-| `--cfg`, `--audio-cfg` | 1.0 | the distilled model wants 1.0 |
-| `--decode tiled\|plain` | tiled | measured: **tiled is faster here** (see results) |
+| `--cfg`, `--audio-cfg` | 1.0 | the distilled model wants 1.0; above 1.0 the negative prompt comes back automatically |
+| `--always-encode-negative` | off | encode the negative even at cfg 1.0, where ComfyUI discards it (−10 s for nothing, see findings) |
+| `--decode tiled\|plain` | tiled | measured: **tiled is faster here**; `plain` is refused unless you pass `--allow-plain-decode` (it wedged this GPU) |
 | `--preset draft\|standard\|quality` | – | any flag you pass explicitly beats the preset |
 | `-o`, `--filename-prefix`, `--host`, `--timeout`, `--json`, `--dry-run`, `--list-models`, `--no-progress`, `-q` | | |
 
@@ -139,9 +140,29 @@ video-second — the same ballpark as `--preset quality`.
 
 ## Findings from the measurements
 
-* **Tiled VAE decode beats untiled here.** Same latents (cache), same geometry:
-  `VAEDecodeTiled` 45.2 s vs `VAEDecode` **50.7 s** — so `--decode tiled` stays
-  the default even though this box has 122 GiB of memory to spare.
+* **At cfg 1.0 the negative prompt is dead weight, so it is not encoded at all
+  (−10 s, bit-identical output).** `comfy/samplers.py::sampling_function` sets
+  `uncond_ = None` whenever the scale is 1.0, and `Guider_LTXAVDualCFG`
+  (`comfy_extras/nodes_lt.py`) only switches that optimization off when
+  `video_cfg != audio_cfg`. With the distilled model's default `--cfg 1.0
+  --audio-cfg 1.0`, the negative `CLIPTextEncode` therefore cost 13.3 s of Gemma
+  time and was thrown away. `build_graph()` now wires the negative conditioning to
+  the *positive* encode in exactly that case, and `--always-encode-negative` brings
+  the old behaviour back. Cold-prompt A/B, same seed: **133.1 s → 123.2 s
+  (−7.4 %)** with provably identical output — PSNR `inf` over the raw frames and
+  identical md5 on the decoded audio. It re-enables itself the moment
+  `--cfg`/`--audio-cfg` > 1, where the embed is genuinely used.
+* **Tiled VAE decode beats untiled here — and untiled is dangerous.** Same latents
+  (cache), same geometry: `VAEDecodeTiled` 45.2 s vs `VAEDecode` **50.7 s**, so
+  `--decode tiled` stays the default even though this box has 122 GiB to spare.
+  It is also a safety issue, not just a speed one: re-measuring `plain` on 0.46
+  (121 frames @ 1152×512, fp32 VAE, with the 20.5 GB LTXAV and 14.6 GB Gemma still
+  resident) wedged the GPU mid-decode. Kernel log: `svm_range_restore_work
+  [amdgpu] hogged CPU`, `ring gfx_0.0.0 timeout`, `Ring gfx_0.0.0 reset
+  succeeded`, `device wedged` — and gnome-shell/gdm went down with it, taking the
+  terminal (and the agent session) with them. The box did **not** reboot; the
+  desktop died. So `main()` refuses `--decode plain` unless you pass
+  `--allow-plain-decode`. Big unified memory does not make untiled decode safe.
 * **Pass 2 + decode dominate** (~66 % of the time). `--no-upscale` roughly
   halves the sampling cost for drafts; `--preset draft` is the right choice when
   you are iterating on a prompt.
@@ -165,7 +186,9 @@ video-second — the same ballpark as `--preset quality`.
 ltx_video.py                 the CLI
 input/barcelona.jpg          sample photo for the quick start (== tests/frames/B_input.jpg)
 start_comfyui.sh             server launcher (ROCm/UMA flags); copy of ../start_comfyui.sh
-tests/test_ltx_video.py      9 offline tests, no server needed:
+TODO-list.md                 work log + open tasks, kept current so a GPU wedge
+                             cannot lose the thread — read this first
+tests/test_ltx_video.py      11 offline tests, no server needed:
                              ../.comfyui/bin/python tests/test_ltx_video.py
 tools/eval_output.py         PSNR / SSIM / motion / loudness check on a render
 tools/flatten_workflow.py    UI-workflow → API-graph converter (used to reverse
@@ -194,3 +217,9 @@ video files — point `-o` at a scratch dir, or add `*.mp4`, if you want a clean
 * The renderer keeps everything resident: peak ≈ 48 GB of the ~117 GiB that the
   iGPU can address, so `--highvram`/`--gpu-only` style flags are not the
   bottleneck for this pipeline.
+* **The whole desktop vanishing mid-render = GPU wedge, not a crash of the box.**
+  Check `journalctl -b 0 -k | grep -iE 'ring .* timeout|device wedged'`. The
+  ComfyUI server usually survives it (`curl 127.0.0.1:8188/system_stats`); the
+  foreground shell does not. Known trigger here: `--decode plain`.
+* After a wedge, `rocm-smi`/`amd-smi` may report a nonsense VRAM total until the
+  server is restarted — that is a symptom, not a reason to reboot.
