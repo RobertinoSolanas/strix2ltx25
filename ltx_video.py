@@ -17,6 +17,9 @@ Typical:
     python ltx_video.py -i photo.jpg -p "..." -d 8 --megapixels 0.9 \\
         --enhance --audio --output cafe.mp4 --json
 
+Sample:  input/barcelona.jpg ships with this repo, so the quick start below is
+self-contained.
+
 Presets (--preset): draft | standard | quality   (see PRESETS below)
 
 Requires: a ComfyUI >= 0.39 with LTX-2.5 weights, and `requests` (already in

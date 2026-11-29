@@ -22,12 +22,17 @@ COMFY=~/Documents/development/comfyui_flu2_strix_halo
 bash $COMFY/start_comfyui.sh            # e.g.  ... > /tmp/comfyui.log 2>&1 &
 
 # 2. five seconds of video from a photo, with sound (bare defaults == --preset standard)
+#    input/barcelona.jpg ships with this repo, so the example needs nothing
+#    outside the checkout except the ComfyUI install itself.
 cd $COMFY/strix2ltx25
 ../.comfyui/bin/python ltx_video.py \
-    -i ../input/barcelona.jpg \
+    -i input/barcelona.jpg \
     -p "Slow cinematic push-in over the city at golden hour; clouds drift, traffic crawls" \
     -d 5 -o out.mp4
 ```
+
+Any other photo works too — pass `-i /path/to/photo.jpg`; it is uploaded to
+ComfyUI's `input/` for you (`../input/…` still works on this machine).
 
 `--dry-run` prints the exact graph without touching the GPU.
 `--list-models` lists the filenames the server accepts for `--unet/--clip/--*-vae`.
@@ -158,6 +163,7 @@ video-second — the same ballpark as `--preset quality`.
 
 ```
 ltx_video.py                 the CLI
+input/barcelona.jpg          sample photo for the quick start (== tests/frames/B_input.jpg)
 start_comfyui.sh             server launcher (ROCm/UMA flags); copy of ../start_comfyui.sh
 tests/test_ltx_video.py      9 offline tests, no server needed:
                              ../.comfyui/bin/python tests/test_ltx_video.py
