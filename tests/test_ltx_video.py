@@ -16,7 +16,8 @@ class Args:
 
     def __init__(self, **kw):
         d = dict(upscale=True, audio=True, enhance=False, decode="tiled", tile_size=768,
-                 strength=0.7, refine_strength=1.0, steps=8, sampler="euler_ancestral",
+                 strength=0.7, refine_strength=1.0, steps=8, refine_steps=3,
+                 sampler="euler_ancestral",
                  cfg=1.0, audio_cfg=1.0, seed=42, img_compression=18,
                  always_encode_negative=False,
                  audio_volume_db=0,
@@ -170,6 +171,28 @@ def test_combo_options_both_object_info_formats():
     assert L.combo_options({"options": ["x"]}) == ["x"]
     assert L.combo_options(["COMBO", {"multiselect": False}]) == []
     assert L.combo_options("COMBO") == []
+
+
+def test_refine_sigmas_schedule():
+    # default must stay byte-identical to the reference workflow's schedule
+    REF = "0.85, 0.7250, 0.4219, 0.0"
+    assert L.refine_sigmas(3) == REF, L.refine_sigmas(3)
+    assert L.refine_sigmas(2) == "0.85, 0.7250, 0.0"
+    assert L.refine_sigmas(1) == "0.85, 0.0"
+    # clamped, never empty, always ends at 0.0, always descending
+    for n in (0, 1, 2, 3, 4, 99):
+        s = L.refine_sigmas(n)
+        vals = [float(v) for v in s.split(",")]
+        assert vals[-1] == 0.0 and vals[0] == 0.85, s
+        assert vals == sorted(vals, reverse=True), s
+
+    # and the graph actually uses what was asked for
+    for n, want in ((3, REF), (2, "0.85, 0.7250, 0.0")):
+        g = L.build_graph("p.jpg", "x", "n", 49, 24, 960, 416,
+                          Args(upscale=True, refine_steps=n))
+        sig = [v["inputs"]["sigmas"] for v in g.values() if v["class_type"] == "ManualSigmas"]
+        assert want in sig, (n, sig)
+        assert len(sig) == 2, sig          # base pass + refine pass
 
 
 def test_plain_decode_is_refused():

@@ -10,6 +10,8 @@ Since I cannot look at pixels here, measure them instead:
   motion    mean absolute luma difference between frame 0 and the last frame
             (~0 = the model ignored the prompt and froze the image)
   audio     mean / peak level from ffmpeg volumedetect  (silent? clipped?)
+  sharpness variance of the Laplacian of luma on frame 0 and the last frame, plus
+            the same number for the source photo - catches a render that got soft
   integrity streams, frame count, fps, duration vs. what was requested
 
     python eval_output.py RENDER.mp4 --source photo.jpg
@@ -26,6 +28,12 @@ from fractions import Fraction
 def run(cmd):
     p = subprocess.run(cmd, capture_output=True, text=True)
     return p.returncode, p.stdout, p.stderr
+
+
+def run_bytes(cmd):
+    """Same as run() but without text mode - needed for rawvideo on stdout."""
+    p = subprocess.run(cmd, capture_output=True)
+    return p.returncode, p.stdout, p.stderr.decode("utf-8", "replace")
 
 
 def probe(path):
@@ -82,6 +90,40 @@ def frame_diff_luma(a, b):
     return sum(raw) / len(raw)
 
 
+def luma(path):
+    """Frame 0 of a video (or a still) as float luma, or None."""
+    import numpy as np
+    rc, dims, _ = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                       "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", path])
+    if rc or "x" not in dims.strip():
+        return None
+    width, height = (int(x) for x in dims.strip().split("x")[:2])
+    rc, out, err = run_bytes(["ffmpeg", "-v", "error", "-i", path, "-frames:v", "1",
+                              "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+    if rc or not out:
+        return None
+    if len(out) < width * height:
+        return None
+    return np.frombuffer(out[:width * height], dtype=np.uint8).reshape(height, width).astype(float)
+
+
+def sharpness(path):
+    """Variance of the Laplacian of luma - a plain high-frequency-energy number.
+
+    PSNR/SSIM against the source photo cannot see *softening* (a blurry frame can
+    score better on fidelity than a sharp one), so a schedule that trades detail
+    for speed needs a metric that only looks at detail.  Compare like-for-like
+    renders; the absolute number depends on the content.
+    """
+    import numpy as np
+    a = luma(path)
+    if a is None or a.shape[0] < 3 or a.shape[1] < 3:
+        return None
+    lap = (-4 * a[1:-1, 1:-1] + a[:-2, 1:-1] + a[2:, 1:-1]
+           + a[1:-1, :-2] + a[1:-1, 2:])
+    return round(float(lap.var()), 1)
+
+
 def audio_level(path):
     rc, _, err = run(["ffmpeg", "-v", "info", "-i", path, "-af", "volumedetect",
                       "-f", "null", "-"])
@@ -119,6 +161,21 @@ def main():
         frame(args.video, 0, first)
         frame(args.video, max(frames - 1, 0), last)
         res["motion_mean_abs_luma_diff"] = round(frame_diff_luma(first, last), 3)
+        res["sharpness_first"] = sharpness(first)
+        res["sharpness_last"] = sharpness(last)
+
+        if args.source:
+            ref0 = f"{td}/ref_sharp.png"
+            ffmpeg(["-i", args.source,
+                    f"-vf", f"scale={v['width']}:{v['height']}:force_original_aspect_ratio=increase,"
+                            f"crop={v['width']}:{v['height']}", ref0])
+            src_sharp = sharpness(ref0)
+            res["sharpness_source_photo"] = src_sharp
+            if src_sharp:
+                # >1 = the render added high-frequency detail the photo does not
+                # have (sharpening/artifacts); <1 = softer than the input
+                res["sharpness_ratio_last_vs_source"] = round(
+                    (res["sharpness_last"] or 0) / src_sharp, 3)
 
         if args.source:
             w, h = v["width"], v["height"]

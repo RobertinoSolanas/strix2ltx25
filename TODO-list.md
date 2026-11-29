@@ -10,7 +10,7 @@ Status snapshot (kept current — update the timestamp when you change anything)
 |---|---|
 | last update | 2026-11-29 ~19:55 CET |
 | HEAD | `5599cf3 perf(cfg 1.0): don't encode a negative prompt ComfyUI throws away` (pushed) |
-| offline tests | `../.comfyui/bin/python tests/test_ltx_video.py` → **11/11 passed** |
+| offline tests | `../.comfyui/bin/python tests/test_ltx_video.py` → **12/12 passed** |
 | server | ComfyUI **0.46.0** on `127.0.0.1:8188`, `--highvram --disable-smart-memory --enable-manager --use-ck-attention` (the last flag is new, see T2) |
 | standard 5 s render | **111.5 s** today · 122.3 s before ck-attention · 133.1 s before the cfg-1.0 elision |
 | models | `ltx-2.5-22b-distilled-transformer-comfy-int8-convrot` (20.5 GB) + `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot` (14.6 GB) |
@@ -170,10 +170,27 @@ _Original note, kept for context:_
   why the untiled variant could wedge the GPU. Lowering `TEMPORAL_SIZE` (e.g. 32
   frames per chunk) is the memory-safety valve if we ever want lower memory; it has
   **not** been measured for speed, and temporal overlaps can band the output.
-- [ ] **T5 — refine-pass length (biggest lever left).** `REFINE_SIGMAS`
-  (`ltx_video.py:72`, 4 sigmas) drives pass 2, still 37.6 s = a third of the render.
-  Dropping to 2 sigmas is the single biggest lever left; needs a visual check
-  (`--strength`, sharpness) — measure with `tools/eval_output.py`, don't eyeball it.
+- [x] **T5 — refine pass: `--refine-steps` added, default deliberately left at 3.**
+  Was a hardcoded constant; now `refine_sigmas(steps)` + the flag (1/2/3, default 3
+  reproduces the old schedule byte for byte, so cached graphs and the reference
+  workflow are unaffected). Because the node cache does the isolation for us, the
+  A/B only re-ran pass 2 + decode:
+
+  | `--refine-steps` | Pass 2 | est. full render | sharpness (last frame) | ratio vs photo | fidelity |
+  |---|---|---|---|---|---|
+  | 3 (default) | 37.6 s | 111.5 s | 66.8 | **1.065** | PSNR 31.03 / SSIM 0.9326 |
+  | 2 | **24.6 s** | ≈ 98 s | 59.7 | **0.952** | PSNR 31.12 / SSIM 0.9329 |
+
+  The renders are otherwise the same shot (PSNR 38 dB, SSIM 0.988, motion 16.8 vs
+  17.2), and fidelity does not notice the difference at all — only sharpness does:
+  3 steps lands slightly *sharper* than the source photo, 2 steps slightly softer.
+  So it is a real detail trade, not a free −12 %: **keep 3 for final renders, use 2
+  when iterating.** 1 step is untested (≈ 12 s of pass 2) and expected to be mushier
+  still — for drafts `--no-upscale`/`--preset draft` is the better tool anyway.
+- [x] **T5a — `tools/eval_output.py` now measures sharpness** (`sharpness_first`,
+  `sharpness_last`, `sharpness_source_photo`, `sharpness_ratio_last_vs_source`):
+  variance of the Laplacian of luma via numpy. Needed because PSNR/SSIM against the
+  source photo *reward* blur, so they are blind to exactly the trade T5 makes.
 - [ ] **T6 — `--fp16-vae` / `--cpu-vae` server flags** for the 32 s decode. On UMA
   fp16 VAE trades a bit of quality for memory pressure; measure before adopting.
 - [ ] **T7 — housekeeping:** `out.mp4` is already ignored (`.gitignore:226 /out.mp4`);
@@ -245,5 +262,7 @@ Old pytorch-SDPA baseline for comparison: 13.3 / 23.5 / 45.1 / 31.5 / 3.1 =
 | 2026-11-29 20:0x | venv/flag audit | `sageattention`/`flash_attn` absent; ck `hip` backend already on; triton gated behind `--enable-triton-backend` |
 | 2026-11-29 20:2x | `--enable-triton-backend` A/B (restart + 2 renders) | steady state identical (23.6/44.9 vs 23.5/45.1), PSNR `inf`; first run +6 s kernel compile → **left off** |
 | 2026-11-29 20:4x | `--use-ck-attention` A/B (restart + 2 renders + fidelity gate) | **122.3 s → 111.5 s**, SSIM 0.933 vs 0.934 → **adopted**, both `start_comfyui.sh` copies updated |
+| 2026-11-29 21:0x | `--refine-steps 2` A/B (cache-isolated, pass 2 only) + new sharpness metric | −13 s but sharpness ratio 1.065 → 0.952 → **default stays 3**, flag documented |
+| 2026-11-29 21:0x | added `refine_sigmas()` + `--refine-steps`, `sharpness()` to eval_output | 12/12 offline tests |
 | 2026-11-29 20:4x | `pkill -f` recipe bit me a second time (the launch command in the same shell line matched its own pattern) | kill and launch must be **separate** commands, and use `mai[n].py` |
 | earlier (Oct 19) | first full benchmark sweep A…H, tiled-vs-untiled decode | see README "Measured on this machine" |

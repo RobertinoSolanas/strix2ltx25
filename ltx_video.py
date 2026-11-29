@@ -68,8 +68,20 @@ SIGMAS = {
     6: "1.0, 0.9875, 0.975, 0.909375, 0.725, 0.421875, 0.0",
     4: "1.0, 0.975, 0.909375, 0.725, 0.421875, 0.0",
 }
-# second (refine) pass: short high-sigma-only schedule
-REFINE_SIGMAS = "0.85, 0.7250, 0.4219, 0.0"
+# second (refine) pass: short high-sigma-only schedule, one entry per model
+# evaluation plus the terminating 0.0.  --refine-steps truncates it.
+REFINE_SIGMA_STEPS = ("0.85", "0.7250", "0.4219")
+
+
+def refine_sigmas(steps: int) -> str:
+    """Refine-pass sigma schedule for `steps` model evaluations (1-3).
+
+    Truncates from the *low-noise* end: with fewer evaluations the coarse
+    correction of the upscaled latent still happens, only the final fine-detail
+    polish is skipped.  steps=3 reproduces the original schedule byte for byte.
+    """
+    n = max(1, min(int(steps), len(REFINE_SIGMA_STEPS)))
+    return ", ".join(REFINE_SIGMA_STEPS[:n]) + ", 0.0"
 
 PRESETS = {
     #                     final MP  steps  refine2x  enhance  audio
@@ -492,7 +504,9 @@ def build_graph(
                                                 "audio_latent": [n_sep1, 1]}, "Pack A/V latent (2)")
         else:
             n_av2 = n_i2v2
-        n_sig2 = node("ManualSigmas", {"sigmas": REFINE_SIGMAS}, "Sigmas (refine)")
+        n_ref = int(args.refine_steps)
+        n_sig2 = node("ManualSigmas", {"sigmas": refine_sigmas(n_ref)},
+                      "Sigmas (refine, %d step%s)" % (n_ref, "" if n_ref == 1 else "s"))
         if audio:
             n_g2 = node("LTXVDualCFGGuider", {"model": [n_unet, 0], "positive": [n_cond, 0],
                                               "negative": [n_cond, 1],
@@ -572,6 +586,10 @@ def parse_args(argv=None):
 
     g = p.add_argument_group("sampling")
     g.add_argument("--steps", type=int, default=8, choices=sorted(SIGMAS), help="pass-1 steps")
+    g.add_argument("--refine-steps", type=int, choices=(1, 2, 3), default=3,
+                   help="model evaluations in the refine pass (default 3 = the "
+                        "reference workflow); 2 saves ~1/3 of pass 2 and softens the "
+                        "finest detail, 1 is a rough draft only")
     g.add_argument("--sampler", default="euler_ancestral")
     g.add_argument("--cfg", type=float, default=1.0, help="video CFG (distilled model wants 1.0)")
     g.add_argument("--audio-cfg", type=float, default=1.0)
@@ -750,7 +768,8 @@ def main(argv=None) -> int:
             "nodes": [{"id": nid, "class_type": graph.get(nid, {}).get("class_type"),
                        "start_s": round(node_times.get(nid, 0.0), 1)}
                       for nid in node_order],
-            "seed": args.seed, "steps": args.steps, "audio": args.audio,
+            "seed": args.seed, "steps": args.steps, "refine_steps": args.refine_steps,
+            "audio": args.audio,
             "enhance": args.enhance, "upscale": args.upscale,
             "audio_volume_db": args.audio_volume_db,
             "strength": args.strength, "unet": args.unet, "clip": args.clip,

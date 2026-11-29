@@ -75,6 +75,7 @@ Duration is snapped onto the VAE's `8n+1` frame grid (`5 s @ 24 fps → 121 fram
 | `--audio-volume-db` | 0 | gain; `-6` leaves headroom (peaks can hit 0 dB) |
 | `--enhance / --no-enhance` | off | Gemma rewrites your one-liner into a long LTX prompt (+~17 s) |
 | `--steps` | 8 | pass-1 sigma schedule (4 / 6 / 8) |
+| `--refine-steps 1\|2\|3` | 3 | evaluations in the refine pass; 2 saves 13 s but costs ~11 % sharpness (measured — see findings) |
 | `--seed` | 42 | `-1` for random |
 | `--cfg`, `--audio-cfg` | 1.0 | the distilled model wants 1.0; above 1.0 the negative prompt comes back automatically |
 | `--always-encode-negative` | off | encode the negative even at cfg 1.0, where ComfyUI discards it (−10 s for nothing, see findings) |
@@ -180,6 +181,19 @@ video-second — the same ballpark as `--preset quality`.
   negative elision (−9.9 s, bit-identical output) plus ck-attention (−10.8 s). Where
   today's 111 s goes: Gemma text encode 13.2 + pass 1 22.8 + pass 2 37.6 +
   video decode 30.8 + audio & mux 4.6.
+* **`--refine-steps 2` buys 13 s and spends detail — default stays 3.** The refine
+  pass is 3 model evaluations on the ×2-upscaled latent. With 2, pass 2 drops
+  37.6 s → 24.6 s, i.e. a full standard render ≈ 98 s (−12 %). What it costs is
+  invisible to fidelity metrics (PSNR vs photo 31.12 vs 31.03 dB, SSIM 0.9329 vs
+  0.9326, motion unchanged) and visible in sharpness: Laplacian variance on the
+  last frame 59.7 vs 66.8, i.e. ratio to the source photo **0.95 vs 1.07** — with 3
+  steps the render is slightly sharper than the input photo, with 2 it is softer.
+  The two renders are otherwise the same shot (PSNR 38 dB, SSIM 0.983). Use it for
+  drafts, not for the take.
+* **Sharpness is now measured, not guessed** — `tools/eval_output.py` reports
+  `sharpness_first/last`, `sharpness_source_photo` and their ratio, because PSNR and
+  SSIM against the source photo reward blur (a soft frame matches the photo better
+  than a sharp one), so any speed change that trades detail needs this metric.
 * **Pass 2 + decode dominate** (~66 % of the time). `--no-upscale` roughly
   halves the sampling cost for drafts; `--preset draft` is the right choice when
   you are iterating on a prompt.
@@ -205,9 +219,9 @@ input/barcelona.jpg          sample photo for the quick start (== tests/frames/B
 start_comfyui.sh             server launcher (ROCm/UMA flags); copy of ../start_comfyui.sh
 TODO-list.md                 work log + open tasks, kept current so a GPU wedge
                              cannot lose the thread — read this first
-tests/test_ltx_video.py      11 offline tests, no server needed:
+tests/test_ltx_video.py      12 offline tests, no server needed:
                              ../.comfyui/bin/python tests/test_ltx_video.py
-tools/eval_output.py         PSNR / SSIM / motion / loudness check on a render
+tools/eval_output.py         PSNR / SSIM / motion / sharpness / loudness on a render
 tools/flatten_workflow.py    UI-workflow → API-graph converter (used to reverse
                              engineer the reference LTX-2.5 subgraph)
 tools/LTX2-5.api.json        that flattened reference graph, kept as a spec
