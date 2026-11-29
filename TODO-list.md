@@ -11,7 +11,8 @@ Status snapshot (kept current — update the timestamp when you change anything)
 | last update | 2026-11-29 ~19:55 CET |
 | HEAD | `5599cf3 perf(cfg 1.0): don't encode a negative prompt ComfyUI throws away` (pushed) |
 | offline tests | `../.comfyui/bin/python tests/test_ltx_video.py` → **11/11 passed** |
-| server | ComfyUI **0.46.0** on `127.0.0.1:8188`, `--highvram --disable-smart-memory --enable-manager` |
+| server | ComfyUI **0.46.0** on `127.0.0.1:8188`, `--highvram --disable-smart-memory --enable-manager --use-ck-attention` (the last flag is new, see T2) |
+| standard 5 s render | **111.5 s** today · 122.3 s before ck-attention · 133.1 s before the cfg-1.0 elision |
 | models | `ltx-2.5-22b-distilled-transformer-comfy-int8-convrot` (20.5 GB) + `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot` (14.6 GB) |
 | box | Strix Halo, Ryzen AI MAX+ 395 / Radeon 8060S, gfx1151, **122 GiB UMA** (iGPU addresses ~117 GiB) |
 
@@ -49,6 +50,8 @@ journalctl -b 0 -k --since "19:35" | grep -iE "ring .*timeout|device wedged|hogg
    other, non-UMA machines. **Do not re-run this experiment.**
 2. **One GPU job at a time, always under `timeout`.** A hung render holds the GPU;
    a second one queued behind it is unrecoverable without killing the server.
+   And never put a `pkill -f <pattern>` and the launch of something containing that
+   pattern in the same command line — `pkill` matched this session's own shell twice.
 3. Keep **≥ 40 GiB free** (`free -g`) before starting a render; the pipeline peaks
    around 48 GB resident and the kernel needs room for the GTT page tables.
 4. Write test renders to `/tmp/…` — `.gitignore` only ignores `/out.mp4` (line 226),
@@ -86,16 +89,17 @@ journalctl -b 0 -k --since "19:35" | grep -iE "ring .*timeout|device wedged|hogg
 Reference run (5 s @ 1152×512, standard preset, negative elided, warm server):
 
 ```
- CLIPTextEncode (prompt)      13.4 s   ← 14.6 GB Gemma load
- Pass 1  (576×256, 8 steps)   23.8 s
- Pass 2  (1152×512, 4 steps)  46.2 s   ┐ ~65 % of the render
- VAEDecodeTiled               32.6 s   ┘
- audio decode + SaveVideo       4.7 s
- total                        123.2 s
+ CLIPTextEncode (prompt)      13.2 s   ← 14.6 GB Gemma load, once per prompt
+ Pass 1  (576×256, 8 steps)   22.8 s
+ Pass 2  (1152×512, 4 steps)  37.6 s   ┐ 61 % of the render
+ VAEDecodeTiled               30.8 s   ┘
+ audio decode + SaveVideo       4.6 s
+ total                       111.5 s
 ```
 
-Order = best expected gain ÷ risk. **Do them one at a time, never both variants
-in one shell loop** (that is what killed the box: the loop kept going into `plain`).
+Order = best expected gain ÷ risk. **Do them one at a time, never two renders in one
+shell loop** (that is what killed the box: the loop kept going into `plain`).
+The two flags left are measured and closed: triton off, ck-attention on.
 
 - [x] **T1 — tile sweep: 768 stays the winner, and the decode lever is flat.**
   Same prompt, same seed, node cache warm, so only `VAEDecodeTiled` re-ran:
@@ -107,12 +111,27 @@ in one shell loop** (that is what killed the box: the loop kept going into `plai
   | 1024 | *deliberately not run* | at 1152×512 a 1024 tile covers ~88 % of the frame → effectively the untiled decode that wedged the box |
 
   Nothing to win here; ~32 s is the cost of decoding 121 frames.
-- [ ] **T2 — attention backend (`--use-ck-attention`).** Server runs plain pytorch
-  SDPA. `sageattention` and `flash_attn` are **not installed** in the venv, so those
-  two flags are dead ends; `--use-ck-attention` (Comfy Kitchen attention) is the one
-  real candidate because the `hip` ck backend is live. Needs a server restart.
-  Measure both `SamplerCustomAdvanced` lines (~68.6 s today) **and** PSNR against
-  `/tmp/dec_t768.mp4` — a different attention kernel can change pixels.
+- [x] **T2 — `--use-ck-attention` is a real −8.8 % and is now the default.**
+  Server log flips to `Using Comfy Kitchen attention` (the `hip` ck backend provides
+  it; `sol_attn` is in its capability list). Same prompt/seed/geometry:
+
+  | | Pass 1 | Pass 2 | sampling | decode | wall |
+  |---|---|---|---|---|---|
+  | pytorch SDPA (before) | 23.5 s | 45.1 s | 68.6 s | 31.5 s | **122.3 s** |
+  | ck attention, cold | 27.1 s | 36.9 s | 64.0 s | 30.9 s | 122.9 s |
+  | ck attention, warm | 22.8 s | **37.6 s** | 60.4 s | 30.8 s | **111.5 s** |
+
+  **Quality gate passed:** `tools/eval_output.py` against the source photo gives
+  SSIM 0.9337 / PSNR 31.12 dB (prompt X) and 0.9326 / 31.03 dB (prompt Y) with ck,
+  vs 0.9332 / 31.08 and 0.9339 / 31.18 with SDPA — indistinguishable. Output is not
+  bit-identical (renders differ at PSNR 29–31 dB from each other): a different
+  attention kernel changes the sampler trajectory, so a plain `psnr` diff is *not*
+  a valid pass/fail here — use the fidelity metrics.
+  Adopted in `start_comfyui.sh` (both copies). `sageattention`/`flash_attn` are not
+  installed, so those flags remain dead ends.
+- [ ] **T2b — does ck-attention help more at `--preset quality`?** Only the standard
+  geometry was measured. If the gain scales with token count, the benefit is bigger
+  where the render is slowest. Low risk, ~6 min.
 - [x] **T3 — triton backend measured: no gain, costs a cold-start penalty → leave OFF.**
   Restarted the server with `--enable-triton-backend` (log confirmed
   `backend triton: … disabled: False`) and re-rendered the reference geometry:
@@ -146,12 +165,13 @@ _Original note, kept for context:_
   nothing can be reused. `--cache-none/--cache-lru` therefore need no tuning.
   **Recipe:** to benchmark decode/mux/gain changes, keep `-p` byte-identical.
 
-- [ ] **T5b — `TEMPORAL_SIZE = 4096` means no temporal chunking.** `ltx_video.py:82`
+- [ ] **T8 — `TEMPORAL_SIZE = 4096` means no temporal chunking.** `ltx_video.py:82`
   decodes all 121 frames in one temporal chunk and only tiles spatially — which is
   why the untiled variant could wedge the GPU. Lowering `TEMPORAL_SIZE` (e.g. 32
   frames per chunk) is the memory-safety valve if we ever want lower memory; it has
   **not** been measured for speed, and temporal overlaps can band the output.
-- [ ] **T5 — refine-pass length.** `REFINE_SIGMAS` (4 sigmas) drives the 46 s pass 2.
+- [ ] **T5 — refine-pass length (biggest lever left).** `REFINE_SIGMAS`
+  (`ltx_video.py:72`, 4 sigmas) drives pass 2, still 37.6 s = a third of the render.
   Dropping to 2 sigmas is the single biggest lever left; needs a visual check
   (`--strength`, sharpness) — measure with `tools/eval_output.py`, don't eyeball it.
 - [ ] **T6 — `--fp16-vae` / `--cpu-vae` server flags** for the 32 s decode. On UMA
@@ -206,9 +226,12 @@ cd strix2ltx25 && timeout 500 ../.comfyui/bin/python ltx_video.py -i input/barce
     -d 5 -o /tmp/ck.mp4 2>&1 | grep -E "^render|Sampler|CLIPText|VAEDecode"
 ```
 
-Baseline for those A/Bs (same prompt/seed, tile 768, `hip` backend, pytorch SDPA):
-`CLIPTextEncode 13.3 s · Pass 1 23.5 s · Pass 2 45.1 s · decode 31.5 s ·
-SaveVideo 3.1 s · 122.3 s wall` — reference file `/tmp/dec_t768.mp4`.
+Current baseline (same prompt/seed, tile 768, ck `hip` backend **+ ck-attention**):
+`CLIPTextEncode 13.2 s · Pass 1 22.8 s · Pass 2 37.6 s · decode 30.8 s ·
+SaveVideo 3.0 s · 111.5 s wall` — reference file `/tmp/ck2.mp4`.
+Old pytorch-SDPA baseline for comparison: 13.3 / 23.5 / 45.1 / 31.5 / 3.1 =
+**122.3 s**, reference file `/tmp/dec_t768.mp4` (prompt X) and `/tmp/tri2.mp4`
+(prompt Y). Note `/tmp/*` is not durable — re-render the baseline if the box ate it.
 
 ## 5. Change log
 
@@ -221,4 +244,6 @@ SaveVideo 3.1 s · 122.3 s wall` — reference file `/tmp/dec_t768.mp4`.
 | 2026-11-29 20:0x | identical-prompt re-run | **36.1 s** — node cache works, corrects the earlier note |
 | 2026-11-29 20:0x | venv/flag audit | `sageattention`/`flash_attn` absent; ck `hip` backend already on; triton gated behind `--enable-triton-backend` |
 | 2026-11-29 20:2x | `--enable-triton-backend` A/B (restart + 2 renders) | steady state identical (23.6/44.9 vs 23.5/45.1), PSNR `inf`; first run +6 s kernel compile → **left off** |
+| 2026-11-29 20:4x | `--use-ck-attention` A/B (restart + 2 renders + fidelity gate) | **122.3 s → 111.5 s**, SSIM 0.933 vs 0.934 → **adopted**, both `start_comfyui.sh` copies updated |
+| 2026-11-29 20:4x | `pkill -f` recipe bit me a second time (the launch command in the same shell line matched its own pattern) | kill and launch must be **separate** commands, and use `mai[n].py` |
 | earlier (Oct 19) | first full benchmark sweep A…H, tiled-vs-untiled decode | see README "Measured on this machine" |

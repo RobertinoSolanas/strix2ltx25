@@ -90,7 +90,9 @@ audio. `quality` = 0.90 MP, ×2 refine, audio + Gemma prompt expansion.
 Strix Halo (Ryzen AI MAX+ 395 / Radeon 8060S, gfx1151, 122 GiB UMA),
 ComfyUI 0.39–0.46, `ltx-2.5-22b-distilled-transformer-comfy-int8-convrot` +
 `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot`, server launched with the
-existing `start_comfyui.sh` flags (`--highvram --disable-smart-memory`).
+existing `start_comfyui.sh` flags (`--highvram --disable-smart-memory`, plus
+`--use-ck-attention` since 2026-11-29 — the A–H table below predates that and the
+cfg-1.0 negative elision, so today's defaults are ~16 % faster, see findings).
 
 | # | settings | output | wall | per video-sec |
 |---|---|---|---|---|
@@ -163,6 +165,21 @@ video-second — the same ballpark as `--preset quality`.
   terminal (and the agent session) with them. The box did **not** reboot; the
   desktop died. So `main()` refuses `--decode plain` unless you pass
   `--allow-plain-decode`. Big unified memory does not make untiled decode safe.
+* **`--use-ck-attention` is free speed (−8.8 %).** Comfy Kitchen attention instead
+  of pytorch SDPA: refine pass 45.1 s → **37.6 s**, whole standard render
+  122.3 s → **111.5 s**, first-frame fidelity unchanged (SSIM 0.9337 vs 0.9332,
+  PSNR vs the source photo 31.1 dB either way). It is *not* bit-identical — a
+  different attention kernel decorrelates the diffusion trajectory (the two renders
+  differ at PSNR 29–31 dB: same scene, different micro-detail), which is expected
+  from a chaotic sampler, hence the explicit quality gate rather than a pixel diff.
+  It is now part of `start_comfyui.sh`. The alternatives are dead ends here:
+  `sageattention`/`flash_attn` are not installed, and `--enable-triton-backend`
+  measured as **no gain** in steady state plus ~6 s of kernel compilation on the
+  first run — deliberately left off.
+* **Cumulative for a standard 5 s render: 133.1 s → 111.5 s (−16 %)** — the cfg-1.0
+  negative elision (−9.9 s, bit-identical output) plus ck-attention (−10.8 s). Where
+  today's 111 s goes: Gemma text encode 13.2 + pass 1 22.8 + pass 2 37.6 +
+  video decode 30.8 + audio & mux 4.6.
 * **Pass 2 + decode dominate** (~66 % of the time). `--no-upscale` roughly
   halves the sampling cost for drafts; `--preset draft` is the right choice when
   you are iterating on a prompt.
