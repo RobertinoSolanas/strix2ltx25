@@ -15,19 +15,28 @@ prompt ┘
 ## Quick start
 
 ```bash
-cd ~/Documents/development/comfyui_flu2_strix_halo
-bash start_comfyui.sh                      # 1. server (or ./start_comfyui.sh once a shebang is added)
-cd project
+COMFY=~/Documents/development/comfyui_flu2_strix_halo
 
-# 2. five seconds of video from a photo, with sound
+# 1. server — the script uses absolute paths, so it works from anywhere.
+#    It has no shebang, so invoke it through bash.
+bash $COMFY/start_comfyui.sh            # e.g.  ... > /tmp/comfyui.log 2>&1 &
+
+# 2. five seconds of video from a photo, with sound (bare defaults == --preset standard)
+cd $COMFY/strix2ltx25
 ../.comfyui/bin/python ltx_video.py \
     -i ../input/barcelona.jpg \
     -p "Slow cinematic push-in over the city at golden hour; clouds drift, traffic crawls" \
-    -d 5 --preset standard -o out.mp4
+    -d 5 -o out.mp4
 ```
 
 `--dry-run` prints the exact graph without touching the GPU.
 `--list-models` lists the filenames the server accepts for `--unet/--clip/--*-vae`.
+
+**Requirements:** a running ComfyUI **0.39–0.46** with the LTX‑2.5 weights, plus
+`requests`; `aiohttp` is used for the websocket progress stream (skip it with
+`--no-progress`), and Pillow is used opportunistically to read the photo's pixel
+size (falls back to 1920×1080 if missing). All three are already in the ComfyUI
+venv, which is why the examples call `../.comfyui/bin/python`.
 
 ## What it builds
 
@@ -73,7 +82,7 @@ audio. `quality` = 0.90 MP, ×2 refine, audio + Gemma prompt expansion.
 ## Measured on this machine
 
 Strix Halo (Ryzen AI MAX+ 395 / Radeon 8060S, gfx1151, 122 GiB UMA),
-ComfyUI 0.39, `ltx-2.5-22b-distilled-transformer-comfy-int8-convrot` +
+ComfyUI 0.39–0.46, `ltx-2.5-22b-distilled-transformer-comfy-int8-convrot` +
 `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot`, server launched with the
 existing `start_comfyui.sh` flags (`--highvram --disable-smart-memory`).
 
@@ -86,18 +95,21 @@ existing `start_comfyui.sh` flags (`--highvram --disable-smart-memory`).
 | E | standard + Gemma, 1088×576, 3.04 s, audio | 2.09 MB | 107.0 s | 35.2 s |
 | F | standard, 1152×512, 5.04 s, audio | 1.38 MB | 131.3 s | 26.0 s |
 | G | = F + `--audio-volume-db -6` | 1.38 MB | **4.6 s** (ComfyUI cache) | — |
+| H | bare defaults (no `--preset`, = standard), 1152×512, 5.04 s, audio — re-run on 0.46 | 1.06 MB | 154.9 s | 30.7 s |
 
-Where the time goes (F, 5 s @ 1152×512, from the websocket timeline):
+Where the time goes (F, 5 s @ 1152×512, from the websocket timeline; H is the
+same geometry re-measured on ComfyUI 0.46 — same shape, noisier VRAM state):
 
 ```
- CLIPTextEncode            13.4 s   (loads the 14.6 GB Gemma text encoder)
- Pass 1  (576×256, 8 steps) 23.3 s
- LTXVLatentUpsampler ×2      0.6 s
- Pass 2  (1152×512, 4 steps) 44.9 s
- audio decode                 1.6 s
- VAEDecodeTiled              41.6 s   ← second biggest cost, worth a look
- SaveVideo (h264+aac mux)     3.2 s
- total                      129.8 s
+                                F        H
+ CLIPTextEncode             13.4 s    26.0 s   (loads the 14.6 GB Gemma text encoder)
+ Pass 1  (576×256, 8 steps) 23.3 s    29.1 s
+ LTXVLatentUpsampler ×2      0.6 s     0.7 s
+ Pass 2  (1152×512, 4 steps) 44.9 s    45.0 s
+ audio decode                 1.6 s     1.6 s
+ VAEDecodeTiled              41.6 s    31.4 s   ← second biggest cost, worth a look
+ SaveVideo (h264+aac mux)     3.2 s     3.1 s
+ total                      129.8 s   153.3 s
 ```
 
 Output verification (`tools/eval_output.py`, ffmpeg PSNR/SSIM/volumedetect):
@@ -110,6 +122,7 @@ Output verification (`tools/eval_output.py`, ffmpeg PSNR/SSIM/volumedetect):
 | E (Gemma) | 27.5 dB | 0.677 | 42.5 | −35.1 dB mean |
 | F | 30.8 dB | 0.932 | 49.7 | −20.1 dB mean, peak 0.0 dB |
 | G (= F −6 dB) | 30.8 dB | 0.932 | 49.7 | −26.1 dB mean, peak −5.3 dB |
+| H (defaults, 0.46) | 31.1 dB | 0.936 | 43.6 | −29.1 dB mean, peak −11.7 dB |
 
 ¹ mean absolute luma difference between first and last frame — ~0 would mean the
 model froze the image. Every render moves; every render keeps the photo
@@ -134,22 +147,40 @@ video-second — the same ballpark as `--preset quality`.
 * **Generated audio can peak at 0 dB.** Use `--audio-volume-db -6`.
 * ComfyUI's node cache makes re-runs with changed *post-processing* nearly free
   (test G: 4.6 s for a full re-encode).
+* ComfyUI 0.46 changed some `/object_info` combos from `[[names], {cfg}]` to
+  `["COMBO", {"options": [names]}]` (and both shapes now coexist on one server).
+  `--list-models` handles either via `combo_options()`; older builds of this
+  script died there with `'str' object has no attribute 'values'`.
+* Rendered audio level is content-dependent — test F peaked at 0 dB, test H at
+  −11.7 dB. `--audio-volume-db -6` is still the safe default habit.
 
 ## Files
 
 ```
 ltx_video.py                 the CLI
-tests/test_ltx_video.py      8 offline tests: python tests/test_ltx_video.py
+start_comfyui.sh             server launcher (ROCm/UMA flags); copy of ../start_comfyui.sh
+tests/test_ltx_video.py      9 offline tests, no server needed:
+                             ../.comfyui/bin/python tests/test_ltx_video.py
 tools/eval_output.py         PSNR / SSIM / motion / loudness check on a render
 tools/flatten_workflow.py    UI-workflow → API-graph converter (used to reverse
                              engineer the reference LTX-2.5 subgraph)
+tools/LTX2-5.api.json        that flattened reference graph, kept as a spec
 tests/*.mp4, tests/frames/   rendered test material
 ```
+
+Anything you render lands where `-o` says; with no `-o` the server's own name is
+reused in the cwd, and `.gitignore` (stock Python template) does **not** exclude
+video files — point `-o` at a scratch dir, or add `*.mp4`, if you want a clean
+`git status`.
 
 ## Troubleshooting
 
 * `ComfyUI not reachable` → start `bash ../start_comfyui.sh`, or fix `--host`.
 * `Value not in list … unet_name` → run `--list-models` and copy the exact name.
+* `'str' object has no attribute 'values'` inside `--list-models` → pre-0.46
+  parsing of `/object_info`; current `combo_options()` accepts both combo shapes.
+* `IMPORT FAILED: custom_nodes/ComfyUI-LTXVideo` in the server log is expected
+  (kornia API change) and harmless here — this pipeline only uses comfy-core.
 * Mis-wired graphs (a link that ended up as a literal string) are caught before
   submission by `validate_graph()`.
 * Long silences from the server (Gemma expansion, VAE decode) are normal; the

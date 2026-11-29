@@ -114,6 +114,25 @@ def fit_dims(src_w: int, src_h: int, megapixels: float, multiple: int) -> tuple[
     return best
 
 
+def combo_options(spec: Any) -> list[str]:
+    """Choice list from an /object_info input spec.
+
+    ComfyUI has shipped this a few ways: the old ``[["a", "b"], {...}]``, and
+    (>= 0.46) ``["COMBO", {"options": [...]}]``.  Handle both without crashing."""
+    if isinstance(spec, (list, tuple)) and spec:
+        if isinstance(spec[0], (list, tuple)):            # old: [[names], {cfg}]
+            return list(spec[0])
+        if len(spec) > 1 and isinstance(spec[1], dict):   # new: ["COMBO", {"options": [names]}]
+            opts = spec[1].get("options")
+            if isinstance(opts, (list, tuple)):
+                return list(opts)
+        return []
+    if isinstance(spec, dict):
+        opts = spec.get("options")
+        return list(opts) if isinstance(opts, (list, tuple)) else list(spec.values())
+    return []
+
+
 def src_size(path: str) -> tuple[int, int]:
     """Read the photo's pixel size without pulling in numpy/torch."""
     try:
@@ -602,8 +621,7 @@ def main(argv=None) -> int:
                                 ("VAELoader", "vae_name", "VAEs"),
                                 ("LatentUpscaleModelLoader", "model_name", "latent upscalers")):
             info = comfy.s.get(f"{comfy.host}/object_info/{cls}", timeout=30).json()
-            opts = info[cls]["input"]["required"][key][0]
-            opts = opts if isinstance(opts, list) else list(opts.values())
+            opts = combo_options(info[cls]["input"]["required"][key])
             print(f"{label} ({cls}):")
             for o in opts:
                 print(f"  {o}")

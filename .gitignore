@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# renders from ltx_video.py (tests/*.mp4 are deliberately committed)
+/out.mp4
+/out_*.mp4
+/video/

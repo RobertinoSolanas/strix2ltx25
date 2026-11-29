@@ -133,6 +133,20 @@ def test_half_res_when_refining():
     assert empty["inputs"]["length"] == 121
 
 
+def test_combo_options_both_object_info_formats():
+    # old comfy-core (< 0.46): [[names], {cfg}]
+    assert L.combo_options([["a.safetensors", "b.safetensors"], {"image_upload": True}]) \
+        == ["a.safetensors", "b.safetensors"]
+    # new comfy-core (>= 0.46): ["COMBO", {"options": [names]}]
+    assert L.combo_options(["COMBO", {"multiselect": False,
+                                      "options": ["RealESRGAN_x4plus.safetensors"]}]) \
+        == ["RealESRGAN_x4plus.safetensors"]
+    # bare dict, and shapes that carry no choices at all
+    assert L.combo_options({"options": ["x"]}) == ["x"]
+    assert L.combo_options(["COMBO", {"multiselect": False}]) == []
+    assert L.combo_options("COMBO") == []
+
+
 def main():
     tests = [(k, v) for k, v in sorted(globals().items())
              if k.startswith("test_") and callable(v)]
