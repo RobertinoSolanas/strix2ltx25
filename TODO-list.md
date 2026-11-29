@@ -32,7 +32,7 @@ journalctl -b 0 -k --since "19:35" | grep -iE "ring .*timeout|device wedged|hogg
 * Kernel lines to look for: `svm_range_restore_work [amdgpu] hogged CPU`,
   `ring gfx_0.0.0 timeout`, `Ring gfx_0.0.0 reset succeeded`, `device wedged`.
 * If the server answers → **keep it**, models are still resident, next render is warm.
-* If it hangs (connection accepted, no reply) → `pkill -f "python main.py"`, wait
+* If it hangs (connection accepted, no reply) → `pkill -f "mai[n].py --highvram"`, wait
   for RAM to drop, then `cd .. && setsid nohup bash start_comfyui.sh > /tmp/comfyui.log 2>&1 &`
   and wait for `To see the GUI go to:` in the log. First render after that is cold
   (+60…90 s while Gemma/LTXAV load).
@@ -113,7 +113,24 @@ in one shell loop** (that is what killed the box: the loop kept going into `plai
   real candidate because the `hip` ck backend is live. Needs a server restart.
   Measure both `SamplerCustomAdvanced` lines (~68.6 s today) **and** PSNR against
   `/tmp/dec_t768.mp4` — a different attention kernel can change pixels.
-- [ ] **T3 — triton backend: switch found, not yet measured.**
+- [x] **T3 — triton backend measured: no gain, costs a cold-start penalty → leave OFF.**
+  Restarted the server with `--enable-triton-backend` (log confirmed
+  `backend triton: … disabled: False`) and re-rendered the reference geometry:
+
+  | run | Pass 1 | Pass 2 | decode | wall | output |
+  |---|---|---|---|---|---|
+  | baseline (pytorch SDPA, no triton) | 23.5 s | 45.1 s | 31.5 s | 122.3 s | reference |
+  | triton, **first** run after restart | 29.6 s | 45.0 s | 31.3 s | 138.4 s | PSNR `inf`, SSIM 1.0 |
+  | triton, warm (fresh prompt) | 23.6 s | 44.9 s | 32.5 s | 121.3 s | — |
+
+  Steady state is identical; the extra 6 s on the first run is triton kernel
+  compilation. Output is bit-identical either way, so the kernels are correct — they
+  are just not faster than what ROCm already does on gfx1151. **Keep the default
+  (off)**; `start_comfyui.sh` unchanged.
+- [ ] **T3b — (dropped unless something changes)** the ck `hip` backend is what is
+  doing the work today; revisit only if comfy-kitchen or ROCm is upgraded.
+
+_Original note, kept for context:_
   `comfy/quant_ops.py` disables comfy-kitchen's triton backend unless the server gets
   **`--enable-triton-backend`** (`comfy/cli_args.py`). Current backend state from the
   log: `hip` enabled ✔ (so we are already on the AMD fast path for quant ops),
@@ -178,7 +195,9 @@ ffmpeg -v error -i /tmp/dec_t768.mp4 -i /tmp/new.mp4 -lavfi psnr -f null - 2>&1 
 
 # A/B a server-side flag: ONE flag per restart, one render per restart
 cd ~/Documents/development/comfyui_flu2_strix_halo
-pkill -f "python main.py"; sleep 5; free -g | head -2
+# NOTE the bracket: pkill -f matches whole command lines, and a plain pattern also
+# matches the shell running the pkill -> it kills your own session (learned once).
+pkill -f "mai[n].py --highvram"; sleep 8; free -g | head -2
 HSA_ENABLE_SDMA=0 HSA_XNACK=1 setsid nohup python ComfyUI/main.py \
     --highvram --disable-smart-memory --use-ck-attention > /tmp/comfyui_ck.log 2>&1 &
 # wait for "To see the GUI go to", then the reference render (first one is cold)
@@ -201,4 +220,5 @@ SaveVideo 3.1 s · 122.3 s wall` — reference file `/tmp/dec_t768.mp4`.
 | 2026-11-29 20:0x | tile sweep 512 vs 768 (cache-warm, decode-only) | 33.3 s vs 31.5 s → keep 768; 1024 skipped as wedge-prone |
 | 2026-11-29 20:0x | identical-prompt re-run | **36.1 s** — node cache works, corrects the earlier note |
 | 2026-11-29 20:0x | venv/flag audit | `sageattention`/`flash_attn` absent; ck `hip` backend already on; triton gated behind `--enable-triton-backend` |
+| 2026-11-29 20:2x | `--enable-triton-backend` A/B (restart + 2 renders) | steady state identical (23.6/44.9 vs 23.5/45.1), PSNR `inf`; first run +6 s kernel compile → **left off** |
 | earlier (Oct 19) | first full benchmark sweep A…H, tiled-vs-untiled decode | see README "Measured on this machine" |
