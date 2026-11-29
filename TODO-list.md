@@ -8,11 +8,11 @@ Status snapshot (kept current — update the timestamp when you change anything)
 
 | | |
 |---|---|
-| last update | 2026-11-29 ~19:55 CET |
-| HEAD | `5599cf3 perf(cfg 1.0): don't encode a negative prompt ComfyUI throws away` (pushed) |
+| last update | 2026-11-29 ~21:30 CET (`git log --oneline -8` for the trail; this file is always committed together with the code it describes) |
 | offline tests | `../.comfyui/bin/python tests/test_ltx_video.py` → **12/12 passed** |
 | server | ComfyUI **0.46.0** on `127.0.0.1:8188`, `--highvram --disable-smart-memory --enable-manager --use-ck-attention` (the last flag is new, see T2) |
-| standard 5 s render | **111.5 s** today · 122.3 s before ck-attention · 133.1 s before the cfg-1.0 elision |
+| standard 5 s render | **111.5 s warm** today · 122.3 s before ck-attention · 133.1 s before the cfg-1.0 elision · ≈ 98 s with `--refine-steps 2` (softer, drafts only) |
+| box state | server restarted through `start_comfyui.sh` and verified end-to-end (see T9) |
 | models | `ltx-2.5-22b-distilled-transformer-comfy-int8-convrot` (20.5 GB) + `gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot` (14.6 GB) |
 | box | Strix Halo, Ryzen AI MAX+ 395 / Radeon 8060S, gfx1151, **122 GiB UMA** (iGPU addresses ~117 GiB) |
 
@@ -24,10 +24,12 @@ The failure mode here is a **GPU wedge, not a reboot**: the desktop and every
 terminal in it die, the machine (and usually the ComfyUI server) survives.
 
 ```bash
-pgrep -af "python main.py"                                    # server still there?
+pgrep -af "mai[n].py"                                         # server still there?
 curl -s -m 5 http://127.0.0.1:8188/system_stats | head -c 200 # answers?
 free -g                                                       # RAM back?
 journalctl -b 0 -k --since "19:35" | grep -iE "ring .*timeout|device wedged|hogged CPU"
+# bracketed pattern in EVERY pgrep/pkill here: a plain one also matches the
+# command line you typed, so it kills your own session
 ```
 
 * Kernel lines to look for: `svm_range_restore_work [amdgpu] hogged CPU`,
@@ -35,8 +37,9 @@ journalctl -b 0 -k --since "19:35" | grep -iE "ring .*timeout|device wedged|hogg
 * If the server answers → **keep it**, models are still resident, next render is warm.
 * If it hangs (connection accepted, no reply) → `pkill -f "mai[n].py --highvram"`, wait
   for RAM to drop, then `cd .. && setsid nohup bash start_comfyui.sh > /tmp/comfyui.log 2>&1 &`
-  and wait for `To see the GUI go to:` in the log. First render after that is cold
-  (+60…90 s while Gemma/LTXAV load).
+  and wait for `To see the GUI go to:` in the log. The first render after that is
+  cold (+60…90 s while Gemma/LTXAV load) **and** pays ~10-15 s of kernel warm-up
+  (see T9) — do not benchmark against it.
 * After a wedge `rocm-smi`/`amd-smi` may report a nonsense VRAM total (e.g. 512 MB).
   Symptom, not a cause; ignore it or restart the server.
 * Then re-run the offline tests (no GPU) before touching the renderer again.
@@ -203,6 +206,17 @@ _Original note, kept for context:_
 * `--decode plain` (see rule 1).
 * More steps at the same geometry: the model is distilled, 8 sigmas is its schedule.
 
+- [x] **T9 — shipped configuration verified end-to-end after restoring the launcher.**
+  Killed the experiment server, relaunched with `bash ../start_comfyui.sh`, log
+  shows `Using Comfy Kitchen attention` (and the expected harmless
+  `IMPORT FAILED: ComfyUI-LTXVideo`), then a plain default run on the quick-start
+  prompt: **125.9 s**, 121 frames @ 1152×512, all `eval_output.py` checks pass —
+  PSNR 31.29 dB / SSIM 0.9373 vs the photo, sharpness ratio 1.01, motion 35.8,
+  audio −27.2 dB mean / −5.3 dB peak (`/tmp/final_check.mp4`).
+  **Caveat for benchmarking: the first render after a server restart is ~10–15 s
+  slower** (pass 1 27.1 s here vs 22.8 s warm) while ROCm/torch warm up their
+  kernels. Always compare warm-to-warm, or cold-to-cold.
+
 ## 4. Recipes
 
 ```bash
@@ -261,8 +275,29 @@ Old pytorch-SDPA baseline for comparison: 13.3 / 23.5 / 45.1 / 31.5 / 3.1 =
 | 2026-11-29 20:0x | identical-prompt re-run | **36.1 s** — node cache works, corrects the earlier note |
 | 2026-11-29 20:0x | venv/flag audit | `sageattention`/`flash_attn` absent; ck `hip` backend already on; triton gated behind `--enable-triton-backend` |
 | 2026-11-29 20:2x | `--enable-triton-backend` A/B (restart + 2 renders) | steady state identical (23.6/44.9 vs 23.5/45.1), PSNR `inf`; first run +6 s kernel compile → **left off** |
+| 2026-11-29 20:3x | `pkill -f` bit me a second time (the launch command in the same shell line matched its own pattern) | kill and launch must be **separate** commands, and use `mai[n].py` |
 | 2026-11-29 20:4x | `--use-ck-attention` A/B (restart + 2 renders + fidelity gate) | **122.3 s → 111.5 s**, SSIM 0.933 vs 0.934 → **adopted**, both `start_comfyui.sh` copies updated |
 | 2026-11-29 21:0x | `--refine-steps 2` A/B (cache-isolated, pass 2 only) + new sharpness metric | −13 s but sharpness ratio 1.065 → 0.952 → **default stays 3**, flag documented |
 | 2026-11-29 21:0x | added `refine_sigmas()` + `--refine-steps`, `sharpness()` to eval_output | 12/12 offline tests |
-| 2026-11-29 20:4x | `pkill -f` recipe bit me a second time (the launch command in the same shell line matched its own pattern) | kill and launch must be **separate** commands, and use `mai[n].py` |
+| 2026-11-29 21:2x | server restored via `start_comfyui.sh`, default run + full eval | 125.9 s cold, every check PASS; first-run-after-restart is +10-15 s |
 | earlier (Oct 19) | first full benchmark sweep A…H, tiled-vs-untiled decode | see README "Measured on this machine" |
+
+## 6. If you are picking this up cold
+
+Speed work on the current pipeline is finished: **133.1 s → 111.5 s** for a standard
+5 s render, everything measured and committed, the box is running the documented
+launcher. What is left, best first:
+
+1. **T2b** — does ck-attention help more at `--preset quality` (0.9 MP, enhance)?
+   ~6 min, low risk, could be a bigger absolute win than the 11 s found here.
+2. **T8** — `TEMPORAL_SIZE = 4096` means the decode never chunks in time; lowering it
+   is the memory valve, and the only untested way to make the 31 s decode cheaper
+   *and* safer. Watch for banding at the temporal overlap.
+3. **T6** — `--fp16-vae` server flag for that same 31 s decode; gate on
+   `sharpness`/fidelity, not on a pixel diff.
+4. `--enhance` still costs ~17 s per prompt and loosens fidelity (SSIM 0.68 vs 0.96);
+   if it stays opt-in, consider making it write the expanded prompt back so a re-run
+   can skip Gemma (cache-friendly, no quality change).
+
+Ground rules before anything touches the GPU: read §1, keep one job at a time, put a
+`timeout` on it, and commit as soon as a measurement lands.
