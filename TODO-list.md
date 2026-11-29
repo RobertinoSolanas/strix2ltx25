@@ -97,30 +97,43 @@ Reference run (5 s @ 1152×512, standard preset, negative elided, warm server):
 Order = best expected gain ÷ risk. **Do them one at a time, never both variants
 in one shell loop** (that is what killed the box: the loop kept going into `plain`).
 
-- [ ] **T1 — tiled decode tile sweep (low risk, ~2 min/run).** `VAEDecodeTiled` is
-  32 s of every standard render; `--tile-size` is exposed but only ever tested at
-  768. Run *each* size as its own command and compare the `VAEDecodeTiled` line:
-  ```bash
-  cd ~/Documents/development/comfyui_flu2_strix_halo/strix2ltx25
-  timeout 400 ../.comfyui/bin/python ltx_video.py -i input/barcelona.jpg \
-      -p "<same prompt>" -d 5 --tile-size 512 -o /tmp/tile512.mp4 2>&1 | grep -E "^render|VAEDecode"
-  ```
-  Note: tiles change pixels slightly, so PSNR-compare against `/tmp/negskip.mp4`
-  (`tools/eval_output.py`) before declaring a winner.
-- [ ] **T2 — attention backend (medium risk: needs a server restart).** Server log
-  says `pytorch attention`. Candidates from `main.py --help`:
-  `--use-ck-attention`, `--use-sage-attention`, `--use-flash-attention`. Sampling is
-  ~70 s of the render, so even 10 % is 7 s. Restart with one flag, re-run the
-  reference render, compare the two `SamplerCustomAdvanced` lines **and** PSNR —
-  wrong/`fp16` attention paths change output, so this is a quality question too.
-- [ ] **T3 — `comfy_kitchen` triton backend is `available: True, disabled: True`**
-  in the server log, and it advertises `rms_rope`, `adaln`, `int8_linear`,
-  `quantize_mxfp8` — i.e. exactly the ops of this int8-convrot model. Find the
-  switch (env var / CLI flag in `ComfyUI/comfy_kitchen`) and A/B the sample passes.
-  Untried: nothing here has been measured yet.
-- [ ] **T4 — node cache policy (low risk).** Log shows a "RAM pressure cache";
-  `--cache-none` / `--cache-lru N` change what gets recomputed on a re-run. Matters
-  for the iterate-on-the-prompt workflow more than for a cold render.
+- [x] **T1 — tile sweep: 768 stays the winner, and the decode lever is flat.**
+  Same prompt, same seed, node cache warm, so only `VAEDecodeTiled` re-ran:
+
+  | `--tile-size` | `VAEDecodeTiled` | note |
+  |---|---|---|
+  | 512 | 33.3 s | slower, no memory headroom gained that we need |
+  | **768** | **31.5 s** | current default, keep |
+  | 1024 | *deliberately not run* | at 1152×512 a 1024 tile covers ~88 % of the frame → effectively the untiled decode that wedged the box |
+
+  Nothing to win here; ~32 s is the cost of decoding 121 frames.
+- [ ] **T2 — attention backend (`--use-ck-attention`).** Server runs plain pytorch
+  SDPA. `sageattention` and `flash_attn` are **not installed** in the venv, so those
+  two flags are dead ends; `--use-ck-attention` (Comfy Kitchen attention) is the one
+  real candidate because the `hip` ck backend is live. Needs a server restart.
+  Measure both `SamplerCustomAdvanced` lines (~68.6 s today) **and** PSNR against
+  `/tmp/dec_t768.mp4` — a different attention kernel can change pixels.
+- [ ] **T3 — triton backend: switch found, not yet measured.**
+  `comfy/quant_ops.py` disables comfy-kitchen's triton backend unless the server gets
+  **`--enable-triton-backend`** (`comfy/cli_args.py`). Current backend state from the
+  log: `hip` enabled ✔ (so we are already on the AMD fast path for quant ops),
+  `eager` enabled, `triton` available but opt-in, `cuda` disabled. It advertises
+  `rms_rope`, `adaln`, `int8_linear`, `quantize_mxfp8`, `convrot_w4a4_linear` —
+  exactly the ops this int8-convrot model uses, so it is the most promising of all
+  the server-side levers. Restart with `--enable-triton-backend`, compare sampling.
+- [x] **T4 — node cache works; use it as an iteration trick (36 s instead of 122 s).**
+  With an identical prompt/seed/geometry, everything upstream of the changed node is
+  cached: a decode-only re-run measured **36.1 s** (31.5 s decode + 3.1 s save).
+  Earlier note in this file claiming the opposite was wrong — those runs changed the
+  prompt text, and a new prompt invalidates CLIP *and* both sample passes, so
+  nothing can be reused. `--cache-none/--cache-lru` therefore need no tuning.
+  **Recipe:** to benchmark decode/mux/gain changes, keep `-p` byte-identical.
+
+- [ ] **T5b — `TEMPORAL_SIZE = 4096` means no temporal chunking.** `ltx_video.py:82`
+  decodes all 121 frames in one temporal chunk and only tiles spatially — which is
+  why the untiled variant could wedge the GPU. Lowering `TEMPORAL_SIZE` (e.g. 32
+  frames per chunk) is the memory-safety valve if we ever want lower memory; it has
+  **not** been measured for speed, and temporal overlaps can band the output.
 - [ ] **T5 — refine-pass length.** `REFINE_SIGMAS` (4 sigmas) drives the 46 s pass 2.
   Dropping to 2 sigmas is the single biggest lever left; needs a visual check
   (`--strength`, sharpness) — measure with `tools/eval_output.py`, don't eyeball it.
@@ -159,7 +172,24 @@ for f in /tmp/a.mp4 /tmp/b.mp4; do ffmpeg -v error -i $f -map 0:a:0 -c pcm_s16le
 
 # quality / motion / loudness of a render
 ../.comfyui/bin/python tools/eval_output.py /tmp/ref.mp4
+
+# pixel-diff a kernel/flag experiment against the current baseline
+ffmpeg -v error -i /tmp/dec_t768.mp4 -i /tmp/new.mp4 -lavfi psnr -f null - 2>&1 | tail -1
+
+# A/B a server-side flag: ONE flag per restart, one render per restart
+cd ~/Documents/development/comfyui_flu2_strix_halo
+pkill -f "python main.py"; sleep 5; free -g | head -2
+HSA_ENABLE_SDMA=0 HSA_XNACK=1 setsid nohup python ComfyUI/main.py \
+    --highvram --disable-smart-memory --use-ck-attention > /tmp/comfyui_ck.log 2>&1 &
+# wait for "To see the GUI go to", then the reference render (first one is cold)
+cd strix2ltx25 && timeout 500 ../.comfyui/bin/python ltx_video.py -i input/barcelona.jpg \
+    -p "Aerial drift over a rooftop garden at dusk, string lights sway, nonce-default" \
+    -d 5 -o /tmp/ck.mp4 2>&1 | grep -E "^render|Sampler|CLIPText|VAEDecode"
 ```
+
+Baseline for those A/Bs (same prompt/seed, tile 768, `hip` backend, pytorch SDPA):
+`CLIPTextEncode 13.3 s · Pass 1 23.5 s · Pass 2 45.1 s · decode 31.5 s ·
+SaveVideo 3.1 s · 122.3 s wall` — reference file `/tmp/dec_t768.mp4`.
 
 ## 5. Change log
 
@@ -168,4 +198,7 @@ for f in /tmp/a.mp4 /tmp/b.mp4; do ffmpeg -v error -i $f -map 0:a:0 -c pcm_s16le
 | 2026-11-29 19:33 | A/B `--always-encode-negative` on/off, cold prompt | 133.1 s vs 123.2 s, PSNR `inf` → elision is free |
 | 2026-11-29 19:40 | `for dec in tiled plain` loop on 0.46 | `tiled` finished (`/tmp/dec_tiled.mp4`), **`plain` wedged the GPU**, desktop + agent session died, box stayed up |
 | 2026-11-29 19:52 | post-mortem via `journalctl -b 0 -k`, guard added, this file written | refuse `--decode plain`, 11/11 tests |
+| 2026-11-29 20:0x | tile sweep 512 vs 768 (cache-warm, decode-only) | 33.3 s vs 31.5 s → keep 768; 1024 skipped as wedge-prone |
+| 2026-11-29 20:0x | identical-prompt re-run | **36.1 s** — node cache works, corrects the earlier note |
+| 2026-11-29 20:0x | venv/flag audit | `sageattention`/`flash_attn` absent; ck `hip` backend already on; triton gated behind `--enable-triton-backend` |
 | earlier (Oct 19) | first full benchmark sweep A…H, tiled-vs-untiled decode | see README "Measured on this machine" |
